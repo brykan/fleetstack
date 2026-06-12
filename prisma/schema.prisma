@@ -1,0 +1,318 @@
+// FleetStack core data model (Phase 0.5).
+// Every business record is scoped to an Organization (the Operator).
+//
+// Dev runs on SQLite. For production, switch provider to "postgresql" and set
+// DATABASE_URL to your Supabase/Neon connection string; the schema is written
+// to be portable (no SQLite-only features).
+
+generator client {
+  provider   = "prisma-client-js"
+  // "client" engine = TypeScript query compiler, no native engine binaries.
+  // Requires a driver adapter at runtime (see src/lib/db.ts).
+  engineType = "client"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Tenancy & auth ----------
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  // Branding (1.1)
+  logoUrl   String?
+  brandColor String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships        Membership[]
+  vehicles           Vehicle[]
+  drivers            Driver[]
+  policies           Policy[]
+  inspections        Inspection[]
+  workOrders         WorkOrder[]
+  rentals            Rental[]
+  payments           Payment[]
+  verificationEvents VerificationEvent[]
+  auditLogs          AuditLog[]
+  invites            Invite[]
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String
+  createdAt DateTime @default(now())
+
+  memberships Membership[]
+  sessions    Session[]
+}
+
+// Role within an Operator org. "owner" > "admin" > "member".
+model Membership {
+  id     String @id @default(cuid())
+  userId String
+  orgId  String
+  role   String // owner | admin | member
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, orgId])
+  @@index([orgId])
+}
+
+model Invite {
+  id        String   @id @default(cuid())
+  orgId     String
+  email     String
+  role      String // admin | member
+  status    String   @default("pending") // pending | accepted | revoked
+  createdAt DateTime @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+}
+
+// Dev-auth sessions (mock auth adapter). Swapped out when Clerk/Auth0 is wired.
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ---------- Fleet ----------
+
+model Vehicle {
+  id           String   @id @default(cuid())
+  orgId        String
+  vin          String
+  make         String
+  model        String
+  year         Int
+  trim         String?
+  color        String?
+  licensePlate String?
+  odometer     Int      @default(0)
+  dailyRateCents Int    @default(0)
+  // onboarding | active | rented | maintenance | retired
+  status       String   @default("onboarding")
+  photos       String   @default("[]") // JSON array of storage URLs
+  registrationDocUrl String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  policies    Policy[]
+  inspections Inspection[]
+  workOrders  WorkOrder[]
+  rentals     Rental[]
+
+  @@unique([orgId, vin])
+  @@index([orgId, status])
+}
+
+// ---------- People (renters, never staff, never payees) ----------
+
+// A Driver is a RENTER: a paying customer. Drivers never receive payouts or
+// earnings. The only outbound money to a driver is `refund` or `deposit_release`.
+model Driver {
+  id             String   @id @default(cuid())
+  orgId          String
+  name           String
+  email          String
+  phone          String?
+  licenseNumber  String?
+  licenseState   String?
+  licenseExpiry  DateTime?
+  // unverified | pending | verified | failed
+  identityStatus String   @default("unverified")
+  // Vendor reference only -- raw biometric images are NEVER stored.
+  identityVendorRef String?
+  identityConsentAt DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  org     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  rentals Rental[]
+  payments Payment[]
+  verificationEvents VerificationEvent[]
+
+  @@unique([orgId, email])
+  @@index([orgId, identityStatus])
+}
+
+// ---------- Insurance ----------
+
+model Policy {
+  id           String   @id @default(cuid())
+  orgId        String
+  vehicleId    String
+  provider     String
+  policyNumber String
+  coverageStart DateTime
+  coverageEnd  DateTime
+  // unverified | pending | verified | lapsed
+  status       String   @default("unverified")
+  verifiedAt   DateTime?
+  vendorRef    String? // Canopy pull id once live verification is wired (2.7)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  org     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  vehicle Vehicle      @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([vehicleId, status])
+}
+
+// ---------- Condition & maintenance ----------
+
+model Inspection {
+  id        String   @id @default(cuid())
+  orgId     String
+  vehicleId String
+  kind      String   @default("safety") // safety | checkout | checkin
+  // JSON object of checklist item -> pass/fail/notes
+  checklist String   @default("{}")
+  passed    Boolean
+  notes     String?
+  inspectedBy String?
+  createdAt DateTime @default(now())
+
+  org     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  vehicle Vehicle      @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([vehicleId])
+}
+
+model WorkOrder {
+  id        String   @id @default(cuid())
+  orgId     String
+  vehicleId String
+  title     String
+  description String?
+  // open | in_progress | blocked | done
+  status    String   @default("open")
+  costCents Int      @default(0)
+  dueAt     DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  vehicle Vehicle      @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, status])
+  @@index([vehicleId])
+}
+
+// ---------- Rentals ----------
+
+model Rental {
+  id        String   @id @default(cuid())
+  orgId     String
+  vehicleId String
+  driverId  String
+  startsAt  DateTime
+  endsAt    DateTime
+  // booked | active | completed | cancelled
+  status    String   @default("booked")
+  rateCentsPerDay Int
+  depositCents    Int @default(0)
+  totalCents      Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org      Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  vehicle  Vehicle      @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  driver   Driver       @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  payments Payment[]
+
+  @@index([orgId, status])
+  @@index([vehicleId])
+  @@index([driverId])
+}
+
+// ---------- Money (canonical money model) ----------
+//
+// direction "in"  -> money the platform collects (from a Driver)
+// direction "out" -> money the platform sends
+//
+// type: rental_charge | deposit_hold | platform_fee | operator_payout |
+//       refund | deposit_release
+//
+// INVARIANT (enforced in src/lib/money.ts and by tests):
+//   counterpartyType "driver" + direction "out" is ONLY legal for
+//   type "refund" or "deposit_release". A payout NEVER targets a driver.
+model Payment {
+  id        String   @id @default(cuid())
+  orgId     String
+  rentalId  String?
+  driverId  String? // set when the counterparty is a driver
+  type      String
+  direction String // in | out
+  counterpartyType String // driver | operator | platform
+  amountCents Int
+  currency  String   @default("usd")
+  // pending | succeeded | failed | held | released
+  status    String   @default("pending")
+  vendorRef String? // Stripe id once Phase 2 is wired
+  createdAt DateTime @default(now())
+
+  org    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  rental Rental?      @relation(fields: [rentalId], references: [id])
+  driver Driver?      @relation(fields: [driverId], references: [id])
+
+  @@index([orgId, type])
+  @@index([rentalId])
+}
+
+// ---------- Audit & verification trail ----------
+
+// Audit trail of identity/insurance checks (0.5) -- one row per check attempt.
+model VerificationEvent {
+  id        String   @id @default(cuid())
+  orgId     String
+  // identity | insurance
+  kind      String
+  subjectType String // driver | policy
+  subjectId String
+  driverId  String?
+  // started | passed | failed
+  outcome   String
+  vendor    String // mock | stripe-identity | persona | canopy
+  vendorRef String?
+  // Pass/fail + reference only. Raw biometric data is never persisted.
+  detail    String?
+  createdAt DateTime @default(now())
+
+  org    Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  driver Driver?      @relation(fields: [driverId], references: [id])
+
+  @@index([orgId, kind])
+  @@index([subjectType, subjectId])
+}
+
+// Append-only audit log (0.8). No update/delete paths exist in app code.
+model AuditLog {
+  id        String   @id @default(cuid())
+  orgId     String
+  actorId   String? // user id; null for system jobs
+  action    String // e.g. rental.created, driver.identity.verified, role.changed
+  subjectType String?
+  subjectId String?
+  detail    String? // JSON
+  createdAt DateTime @default(now())
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+}
